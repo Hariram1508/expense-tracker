@@ -5,12 +5,22 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "server": "node --experimental-sqlite server/index.js",
+    "dev:all": "concurrently -n API,WEB -c green,cyan \"npm run server\" \"npm run dev\"",
+    "seed": "node --experimental-sqlite server/seed.js",
+    "start": "node --experimental-sqlite server/index.js",
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview"
   },
   "dependencies": {
     "chart.js": "^4.5.0",
+    "concurrently": "^10.1.0",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "lucide-react": "^1.96.0",
     "react": "^19.1.1",
     "react-chartjs-2": "^5.3.0",
     "react-dom": "^19.1.1",
