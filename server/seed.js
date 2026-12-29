@@ -124,6 +124,34 @@ export function seedDemoAccount() {
     insertBudget.run(uuidv4(), userId, b.category, b.limit_amount, currentMonth);
   }
 
+  const nextMonthDate = `${ym(1)}-01`;
+  const nextMonthRent = `${ym(1)}-02`;
+  const nextMonthFiber = `${ym(1)}-05`;
+  const sampleRecurring = [
+    { type: 'income', description: 'Monthly Salary', amount: 75000, category: 'Salary', payment_method: 'Bank Transfer', frequency: 'monthly', next_due_date: nextMonthDate, notes: 'Auto payroll credit' },
+    { type: 'expense', description: 'Apartment Rent', amount: 16000, category: 'Rent', payment_method: 'Bank Transfer', frequency: 'monthly', next_due_date: nextMonthRent, notes: 'Monthly house rent' },
+    { type: 'expense', description: 'Fiber Internet & Streaming', amount: 1199, category: 'Bills & Utilities', payment_method: 'UPI', frequency: 'monthly', next_due_date: nextMonthFiber, notes: 'Broadband + OTT bundle' },
+  ];
+
+  const insertRecurring = db.prepare(`
+    INSERT INTO recurring_rules (id, user_id, type, description, amount, category, payment_method, frequency, next_due_date, notes, is_active)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+  `);
+  for (const r of sampleRecurring) {
+    insertRecurring.run(
+      uuidv4(),
+      userId,
+      r.type,
+      r.description,
+      r.amount,
+      r.category,
+      r.payment_method,
+      r.frequency,
+      r.next_due_date,
+      r.notes
+    );
+  }
+
   return { seeded: true, email: demoEmail, userId };
 }
 

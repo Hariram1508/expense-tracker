@@ -164,6 +164,225 @@ app.patch('/api/auth/me', requireAuth, (req, res) => {
   }
 });
 
+app.patch('/api/auth/password', requireAuth, (req, res) => {
+  try {
+    const currentPassword = String(req.body?.currentPassword || '');
+    const newPassword = String(req.body?.newPassword || '');
+
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ error: 'Current password and new password are required.' });
+    }
+    if (newPassword.length < 6) {
+      return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    }
+
+    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.userId);
+    if (!user || !verifyPassword(currentPassword, user.password_hash)) {
+      return res.status(401).json({ error: 'Current password is incorrect.' });
+    }
+
+    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
+      hashPassword(newPassword),
+      req.userId
+    );
+    return res.json({ success: true, message: 'Password updated successfully.' });
+  } catch (err) {
+    console.error('Change password error:', err);
+    return res.status(500).json({ error: 'Failed to change password.' });
+  }
+});
+
+app.delete('/api/auth/me', requireAuth, (req, res) => {
+  try {
+    const password = String(req.body?.password || '');
+    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.userId);
+    if (!user) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+    if (!password || !verifyPassword(password, user.password_hash)) {
+      return res.status(401).json({ error: 'Please enter your current password to confirm deletion.' });
+    }
+
+    db.prepare('DELETE FROM users WHERE id = ?').run(req.userId);
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('Delete account error:', err);
+    return res.status(500).json({ error: 'Failed to delete account.' });
+  }
+});
+
+// --- Recurring Rules Helper & Routes ---
+function advanceDueDate(dateStr, frequency) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (frequency === 'weekly') {
+    dt.setUTCDate(dt.getUTCDate() + 7);
+  } else if (frequency === 'yearly') {
+    dt.setUTCFullYear(dt.getUTCFullYear() + 1);
+  } else {
+    dt.setUTCMonth(dt.getUTCMonth() + 1);
+  }
+  return dt.toISOString().slice(0, 10);
+}
+
+function mapRecurring(row) {
+  return {
+    id: row.id,
+    type: row.type,
+    description: row.description,
+    amount: Number(row.amount),
+    category: row.category,
+    paymentMethod: row.payment_method,
+    frequency: row.frequency,
+    nextDueDate: row.next_due_date,
+    notes: row.notes || '',
+    isActive: Boolean(row.is_active),
+    lastRunDate: row.last_run_date || null,
+    createdAt: row.created_at,
+  };
+}
+
+function processDueRecurringForUser(userId) {
+  const today = new Date().toISOString().slice(0, 10);
+  const dueRules = db
+    .prepare(`
+      SELECT * FROM recurring_rules
+      WHERE user_id = ? AND is_active = 1 AND next_due_date <= ?
+      ORDER BY next_due_date ASC
+    `)
+    .all(userId, today);
+
+  let createdCount = 0;
+  const insertTx = db.prepare(`
+    INSERT INTO transactions (id, user_id, type, description, amount, category, payment_method, date, notes)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const updateRule = db.prepare(`
+    UPDATE recurring_rules
+    SET next_due_date = ?, last_run_date = ?
+    WHERE id = ? AND user_id = ?
+  `);
+
+  for (const rule of dueRules) {
+    let nextDue = rule.next_due_date;
+    let lastRun = rule.last_run_date;
+    let safety = 0;
+    // Generate up to 12 overdue occurrences per call to prevent runaway loops
+    while (nextDue <= today && safety < 12) {
+      const noteText = rule.notes ? `${rule.notes} (Auto-recurring)` : 'Auto-recurring entry';
+      insertTx.run(
+        uuidv4(),
+        userId,
+        rule.type,
+        rule.description,
+        Number(rule.amount),
+        rule.category,
+        rule.payment_method,
+        nextDue,
+        noteText
+      );
+      lastRun = nextDue;
+      nextDue = advanceDueDate(nextDue, rule.frequency);
+      createdCount += 1;
+      safety += 1;
+    }
+    updateRule.run(nextDue, lastRun, rule.id, userId);
+  }
+
+  return createdCount;
+}
+
+app.get('/api/recurring', requireAuth, (req, res) => {
+  const rows = db
+    .prepare('SELECT * FROM recurring_rules WHERE user_id = ? ORDER BY is_active DESC, next_due_date ASC')
+    .all(req.userId);
+  return res.json({ rules: rows.map(mapRecurring) });
+});
+
+app.post('/api/recurring', requireAuth, (req, res) => {
+  try {
+    const type = req.body?.type === 'income' ? 'income' : 'expense';
+    const description = String(req.body?.description || '').trim();
+    const amount = Number(req.body?.amount);
+    const category = String(req.body?.category || (type === 'income' ? 'Salary' : 'Bills & Utilities')).trim();
+    const paymentMethod = String(req.body?.paymentMethod || 'UPI').trim();
+    const allowedFreq = ['weekly', 'monthly', 'yearly'];
+    const frequency = allowedFreq.includes(req.body?.frequency) ? req.body.frequency : 'monthly';
+    const nextDueDate = String(req.body?.nextDueDate || '').trim();
+    const notes = String(req.body?.notes || '').trim();
+
+    if (!description) {
+      return res.status(400).json({ error: 'Description is required.' });
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return res.status(400).json({ error: 'Amount must be greater than 0.' });
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(nextDueDate)) {
+      return res.status(400).json({ error: 'Please provide a valid next due date (YYYY-MM-DD).' });
+    }
+
+    const id = uuidv4();
+    db.prepare(`
+      INSERT INTO recurring_rules (id, user_id, type, description, amount, category, payment_method, frequency, next_due_date, notes, is_active)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+    `).run(id, req.userId, type, description, amount, category, paymentMethod, frequency, nextDueDate, notes);
+
+    const created = db.prepare('SELECT * FROM recurring_rules WHERE id = ?').get(id);
+    return res.status(201).json({ rule: mapRecurring(created) });
+  } catch (err) {
+    console.error('Create recurring error:', err);
+    return res.status(500).json({ error: 'Failed to create recurring rule.' });
+  }
+});
+
+app.patch('/api/recurring/:id', requireAuth, (req, res) => {
+  const existing = db
+    .prepare('SELECT * FROM recurring_rules WHERE id = ? AND user_id = ?')
+    .get(req.params.id, req.userId);
+  if (!existing) {
+    return res.status(404).json({ error: 'Recurring rule not found.' });
+  }
+
+  const isActive = req.body?.isActive !== undefined ? (req.body.isActive ? 1 : 0) : existing.is_active;
+  const nextDueDate =
+    req.body?.nextDueDate && /^\d{4}-\d{2}-\d{2}$/.test(req.body.nextDueDate)
+      ? req.body.nextDueDate
+      : existing.next_due_date;
+
+  db.prepare('UPDATE recurring_rules SET is_active = ?, next_due_date = ? WHERE id = ? AND user_id = ?').run(
+    isActive,
+    nextDueDate,
+    req.params.id,
+    req.userId
+  );
+
+  const updated = db.prepare('SELECT * FROM recurring_rules WHERE id = ?').get(req.params.id);
+  return res.json({ rule: mapRecurring(updated) });
+});
+
+app.delete('/api/recurring/:id', requireAuth, (req, res) => {
+  const info = db
+    .prepare('DELETE FROM recurring_rules WHERE id = ? AND user_id = ?')
+    .run(req.params.id, req.userId);
+  if (info.changes === 0) {
+    return res.status(404).json({ error: 'Recurring rule not found.' });
+  }
+  return res.json({ success: true });
+});
+
+app.post('/api/recurring/process', requireAuth, (req, res) => {
+  try {
+    const createdCount = processDueRecurringForUser(req.userId);
+    const rows = db
+      .prepare('SELECT * FROM recurring_rules WHERE user_id = ? ORDER BY is_active DESC, next_due_date ASC')
+      .all(req.userId);
+    return res.json({ createdCount, rules: rows.map(mapRecurring) });
+  } catch (err) {
+    console.error('Process recurring error:', err);
+    return res.status(500).json({ error: 'Failed to process recurring rules.' });
+  }
+});
+
 // --- Categories Routes ---
 app.get('/api/categories', requireAuth, (req, res) => {
   const rows = db

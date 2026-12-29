@@ -75,6 +75,26 @@ export function initDatabase() {
       UNIQUE(user_id, category, month),
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS recurring_rules (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      type TEXT NOT NULL CHECK(type IN ('expense', 'income')),
+      description TEXT NOT NULL,
+      amount REAL NOT NULL CHECK(amount > 0),
+      category TEXT NOT NULL,
+      payment_method TEXT NOT NULL DEFAULT 'UPI',
+      frequency TEXT NOT NULL CHECK(frequency IN ('weekly', 'monthly', 'yearly')),
+      next_due_date TEXT NOT NULL,
+      notes TEXT DEFAULT '',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      last_run_date TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_recurring_user_due
+      ON recurring_rules(user_id, is_active, next_due_date);
   `);
 }
 
